@@ -20,21 +20,30 @@ package org.hotswap.agent.util.classloader;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.security.ProtectionDomain;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import org.hotswap.agent.javassist.CannotCompileException;
 import org.hotswap.agent.javassist.ClassPool;
 import org.hotswap.agent.javassist.CtClass;
 import org.hotswap.agent.javassist.LoaderClassPath;
 import org.hotswap.agent.javassist.NotFoundException;
+import org.hotswap.agent.javassist.bytecode.ClassFile;
+import org.hotswap.agent.javassist.bytecode.ConstPool;
 import org.hotswap.agent.logging.AgentLogger;
 import org.hotswap.agent.util.scanner.ClassPathScanner;
 import org.hotswap.agent.util.scanner.Scanner;
@@ -60,6 +69,9 @@ public class ClassLoaderDefineClassPatcher {
 
     private static Map<String, List<byte[]>> pluginClassCache = new HashMap<>();
 
+    // plugin path -> name of a plugin package -> names of the plugin packages its classes refer to
+    private static final Map<String, Map<String, Set<String>>> pluginPackageReferences = new HashMap<>();
+
     /**
      * Patch the classloader.
      *
@@ -70,6 +82,26 @@ public class ClassLoaderDefineClassPatcher {
      */
     public void patch(final ClassLoader classLoaderFrom, final String pluginPath,
                       final ClassLoader classLoaderTo, final ProtectionDomain protectionDomain) {
+        patch(classLoaderFrom, pluginPath, classLoaderTo, protectionDomain, className -> true);
+    }
+
+    /**
+     * Patch the classloader with classes of some plugin packages only.
+     *
+     * @param classLoaderFrom  classloader to load classes from
+     * @param pluginPath       path to copy
+     * @param classLoaderTo    classloader to copy classes to
+     * @param protectionDomain required protection in target classloader
+     * @param pluginPackages   names of the packages directly in pluginPath, copied with their subpackages
+     */
+    public void patch(final ClassLoader classLoaderFrom, final String pluginPath, final ClassLoader classLoaderTo,
+                      final ProtectionDomain protectionDomain, final Set<String> pluginPackages) {
+        patch(classLoaderFrom, pluginPath, classLoaderTo, protectionDomain,
+                className -> pluginPackages.contains(getPluginPackage(pluginPath, className)));
+    }
+
+    private void patch(final ClassLoader classLoaderFrom, final String pluginPath, final ClassLoader classLoaderTo,
+                       final ProtectionDomain protectionDomain, final Predicate<String> classNameFilter) {
 
         List<byte[]> cache = getPluginCache(classLoaderFrom, pluginPath);
 
@@ -86,6 +118,9 @@ public class ClassLoaderDefineClassPatcher {
             for (byte[] pluginBytes: cache) {
                 CtClass pluginClass = null;
                 try {
+                    if (!classNameFilter.test(readClassFile(pluginBytes).getName())) {
+                        continue;
+                    }
                     // force to load class in classLoaderFrom (it may not yet be loaded) and if the classLoaderTo
                     // is a parent of classLoaderFrom, after definition in classLoaderTo will classLoaderFrom return
                     // class from parent classloader instead own definition (hence change of behaviour).
@@ -115,6 +150,96 @@ public class ClassLoaderDefineClassPatcher {
 
         LOGGER.debug("Classloader {} patched with plugin classes from agent classloader {}.", classLoaderTo, classLoaderFrom);
 
+    }
+
+    /**
+     * Returns the plugin package of a class: the name of the package directly in pluginPath the class belongs to, e.g.
+     * "cxf" for org.hotswap.agent.plugin.cxf.jaxrs.CxfJAXRSPlugin.
+     *
+     * @param pluginPath path of the plugins
+     * @param className  name of the class
+     * @return the name, empty for a class directly in pluginPath, or null for a class outside of it
+     */
+    public static String getPluginPackage(String pluginPath, String className) {
+        String prefix = pluginPath.replace('/', '.') + ".";
+        if (!className.startsWith(prefix)) {
+            return null;
+        }
+        int end = className.indexOf('.', prefix.length());
+        return end < 0 ? "" : className.substring(prefix.length(), end);
+    }
+
+    /**
+     * Returns the plugin package and the ones its classes refer to, directly or not, e.g. the classes shared by the CDI
+     * plugins for one of them. Class names in string constants count too.
+     *
+     * @param classLoaderFrom classloader to load classes from
+     * @param pluginPath      path of the plugins
+     * @param pluginPackage   name of the package, see {@link #getPluginPackage}
+     * @return names of the packages, only the given one if there are no classes in it
+     */
+    public Set<String> getRequiredPluginPackages(ClassLoader classLoaderFrom, String pluginPath, String pluginPackage) {
+        Map<String, Set<String>> references = getPluginPackageReferences(classLoaderFrom, pluginPath);
+        Set<String> required = new HashSet<>();
+        Deque<String> toVisit = new ArrayDeque<>();
+        toVisit.add(pluginPackage);
+        while (!toVisit.isEmpty()) {
+            String visited = toVisit.remove();
+            if (required.add(visited)) {
+                toVisit.addAll(references.getOrDefault(visited, Collections.emptySet()));
+            }
+        }
+        return required;
+    }
+
+    private Map<String, Set<String>> getPluginPackageReferences(ClassLoader classLoaderFrom, String pluginPath) {
+        List<byte[]> cache = getPluginCache(classLoaderFrom, pluginPath);
+        synchronized (pluginPackageReferences) {
+            Map<String, Set<String>> references = pluginPackageReferences.get(pluginPath);
+            if (references == null) {
+                references = new HashMap<>();
+                for (byte[] pluginBytes : cache) {
+                    try {
+                        ClassFile classFile = readClassFile(pluginBytes);
+                        Set<String> packages = references.computeIfAbsent(
+                                getPluginPackage(pluginPath, classFile.getName()), name -> new HashSet<>());
+                        for (String referenced : classFile.getConstPool().getClassNames()) {
+                            // array types are "[Lorg/hotswap/...;"
+                            String name = referenced.replaceFirst("^\\[+L", "").replace('/', '.');
+                            String referencedPackage = getPluginPackage(pluginPath, name);
+                            if (referencedPackage != null) {
+                                packages.add(referencedPackage);
+                            }
+                        }
+                        addPackagesInStrings(classFile.getConstPool(), pluginPath, packages);
+                    } catch (IOException e) {
+                        LOGGER.error("Unable to read a plugin class", e);
+                    }
+                }
+                pluginPackageReferences.put(pluginPath, references);
+            }
+            return references;
+        }
+    }
+
+    // plugins refer to classes also by name, in the code they insert into other classes
+    private static void addPackagesInStrings(ConstPool constPool, String pluginPath, Set<String> packages) {
+        Pattern className = Pattern.compile(Pattern.quote(pluginPath.replace('/', '.')) + "\\.([\\w.$]+)");
+        for (int i = 1; i < constPool.getSize(); i++) {
+            if (constPool.getTag(i) == ConstPool.CONST_String) {
+                Matcher matcher = className.matcher(constPool.getStringInfo(i));
+                while (matcher.find()) {
+                    String referencedPackage = getPluginPackage(pluginPath, matcher.group());
+                    if (referencedPackage != null && !referencedPackage.isEmpty()) {
+                        packages.add(referencedPackage);
+                    }
+                }
+            }
+        }
+    }
+
+    private static ClassFile readClassFile(byte[] bytes) throws IOException {
+        return new ClassFile(new DataInputStream(new ByteArrayInputStream(bytes)));
     }
 
     private void transferTo(CtClass pluginClass, String pluginPath, ClassLoader classLoaderTo,
@@ -214,5 +339,22 @@ public class ClassLoaderDefineClassPatcher {
                 !classLoader.getClass().getName().equals("net.bytebuddy.dynamic.loading.ByteArrayClassLoader") &&
                 !classLoader.getClass().getName().equals("net.bytebuddy.utility.dispatcher.JavaDispatcher$DynamicClassLoader")
                 ;
+    }
+
+    /**
+     * Check if the classloader should get the classes of a plugin when the plugin needs them, not those of all plugins
+     * at once. It is so for JBoss Modules: WildFly has a class loader for each of its hundreds of modules and for each
+     * part of a deployment, most of them never need a plugin. The copies in all of them took about 450 MB of metaspace.
+     *
+     * @param classLoader classloader to check
+     * @return true if the classes should be copied for each plugin separately
+     */
+    public boolean isPatchedOnDemand(ClassLoader classLoader) {
+        for (Class<?> c = classLoader == null ? null : classLoader.getClass(); c != null; c = c.getSuperclass()) {
+            if (c.getName().equals("org.jboss.modules.ModuleClassLoader")) {
+                return true;
+            }
+        }
+        return false;
     }
 }

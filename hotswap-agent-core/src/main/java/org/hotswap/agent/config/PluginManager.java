@@ -28,6 +28,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 
 import com.jetbrains.Hotswap;
@@ -50,6 +51,8 @@ public class PluginManager {
     private static AgentLogger LOGGER = AgentLogger.getLogger(PluginManager.class);
 
     public static final String PLUGIN_PACKAGE = "org.hotswap.agent.plugin";
+
+    private static final String PLUGIN_PATH = PLUGIN_PACKAGE.replace('.', '/');
 
     ////////////////////////// MANAGER SINGLETON /////////////////////////////////////
 
@@ -189,6 +192,8 @@ public class PluginManager {
 
     ClassLoaderDefineClassPatcher classLoaderPatcher = new ClassLoaderDefineClassPatcher();
     Map<ClassLoader, PluginConfiguration> classLoaderConfigurations = Collections.synchronizedMap(new HashMap<>());
+    // classloaders that get plugin classes on demand -> plugin packages already copied, guarded by initClassLoaderLock
+    private final Map<ClassLoader, Set<String>> onDemandClassLoaders = Collections.synchronizedMap(new WeakHashMap<>());
     Set<ClassLoaderInitListener> classLoaderInitListeners = new HashSet<>();
 
     public void registerClassLoaderInitListener(ClassLoaderInitListener classLoaderInitListener) {
@@ -223,8 +228,12 @@ public class PluginManager {
 
             // transformation
             if (classLoader != null && classLoaderPatcher.isPatchAvailable(classLoader)) {
-                classLoaderPatcher.patch(getClass().getClassLoader(), PLUGIN_PACKAGE.replace(".", "/"),
-                        classLoader, protectionDomain);
+                if (classLoaderPatcher.isPatchedOnDemand(classLoader)) {
+                    // the classes are copied in initPluginClasses()
+                    onDemandClassLoaders.put(classLoader, new HashSet<>());
+                } else {
+                    classLoaderPatcher.patch(getClass().getClassLoader(), PLUGIN_PATH, classLoader, protectionDomain);
+                }
             }
 
             // create new configuration for the classloader
@@ -241,6 +250,41 @@ public class PluginManager {
     }
 
     /**
+     * Copy the classes of a plugin (and of the plugins it uses) to the classloader, if it did not get the classes of all
+     * plugins in {@link #initClassLoader}, see {@link ClassLoaderDefineClassPatcher#isPatchedOnDemand}. Has to be called
+     * before the plugin does anything in the classloader.
+     *
+     * @param pluginClassName  name of the plugin class, or of another class of the plugin
+     * @param classLoader      initialized classloader
+     * @param protectionDomain protection domain for the classes
+     */
+    public void initPluginClasses(String pluginClassName, ClassLoader classLoader, ProtectionDomain protectionDomain) {
+        Set<String> copied = classLoader == null ? null : onDemandClassLoaders.get(classLoader);
+        if (copied == null) {
+            return;
+        }
+        String pluginPackage = ClassLoaderDefineClassPatcher.getPluginPackage(PLUGIN_PATH, pluginClassName);
+        if (pluginPackage == null) {
+            return;
+        }
+        initClassLoaderLock.lock();
+        try {
+            if (copied.contains(pluginPackage)) {
+                return;
+            }
+            Set<String> missing = classLoaderPatcher.getRequiredPluginPackages(getClass().getClassLoader(), PLUGIN_PATH,
+                    pluginPackage);
+            missing.removeAll(copied);
+            LOGGER.debug("Copying plugins {} to classloader {}.", missing, classLoader);
+            // before the copying, which loads classes of the classloader and may get here again
+            copied.addAll(missing);
+            classLoaderPatcher.patch(getClass().getClassLoader(), PLUGIN_PATH, classLoader, protectionDomain, missing);
+        } finally {
+            initClassLoaderLock.unlock();
+        }
+    }
+
+    /**
      * Remove any classloader reference and close all plugin instances associated with classloader.
      * This method is called typically after webapp undeploy.
      *
@@ -249,6 +293,7 @@ public class PluginManager {
     public void closeClassLoader(ClassLoader classLoader) {
         pluginRegistry.closeClassLoader(classLoader);
         classLoaderConfigurations.remove(classLoader);
+        onDemandClassLoaders.remove(classLoader);
         hotswapTransformer.closeClassLoader(classLoader);
         watcher.closeClassLoader(classLoader);
     }
