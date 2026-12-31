@@ -37,6 +37,7 @@ import org.hotswap.agent.command.Scheduler;
 import org.hotswap.agent.command.impl.SchedulerImpl;
 import org.hotswap.agent.logging.AgentLogger;
 import org.hotswap.agent.reload.ReloadTracker;
+import org.hotswap.agent.util.ClassLoaderSet;
 import org.hotswap.agent.util.HotswapTransformer;
 import org.hotswap.agent.util.classloader.ClassLoaderDefineClassPatcher;
 import org.hotswap.agent.watch.Watcher;
@@ -194,6 +195,7 @@ public class PluginManager {
     Map<ClassLoader, PluginConfiguration> classLoaderConfigurations = Collections.synchronizedMap(new HashMap<>());
     // classloaders that get plugin classes on demand -> plugin packages already copied, guarded by initClassLoaderLock
     private final Map<ClassLoader, Set<String>> onDemandClassLoaders = Collections.synchronizedMap(new WeakHashMap<>());
+    private final ClassLoaderSet discardedClassLoaders = new ClassLoaderSet();
     Set<ClassLoaderInitListener> classLoaderInitListeners = new HashSet<>();
 
     public void registerClassLoaderInitListener(ClassLoaderInitListener classLoaderInitListener) {
@@ -210,8 +212,11 @@ public class PluginManager {
 
     public void initClassLoader(ClassLoader classLoader, ProtectionDomain protectionDomain) {
 
-        if (classLoaderConfigurations.containsKey(classLoader))
+        if (classLoaderConfigurations.containsKey(classLoader) || isDiscarded(classLoader))
             return;
+
+        // a server may start an application again with the same class loader
+        hotswapTransformer.openClassLoader(classLoader);
 
         // parent of current classloader (system/bootstrap)
         if (getClass().getClassLoader() != null &&
@@ -296,6 +301,22 @@ public class PluginManager {
         onDemandClassLoaders.remove(classLoader);
         hotswapTransformer.closeClassLoader(classLoader);
         watcher.closeClassLoader(classLoader);
+    }
+
+    /**
+     * Close a classloader that will not be used again, unlike {@link #closeClassLoader}, after which a server may start the
+     * application with the same classloader. Classes still loaded in it, e.g. while other modules of the application are
+     * being stopped, do not initialize plugins again.
+     *
+     * @param classLoader the classloader to clean up
+     */
+    public void discardClassLoader(ClassLoader classLoader) {
+        discardedClassLoaders.add(classLoader);
+        closeClassLoader(classLoader);
+    }
+
+    public boolean isDiscarded(ClassLoader classLoader) {
+        return discardedClassLoaders.contains(classLoader);
     }
 
 
