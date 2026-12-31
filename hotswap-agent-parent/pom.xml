@@ -343,7 +343,7 @@
     </dependencyManagement>
 
     <properties>
-        <revision>2.0.5-caltha1</revision>
+        <revision>2.0.5-caltha2</revision>
         <dcevm>dcevm</dcevm>
         <!-- Set by the optimize-code-flush profile on JDK 25+, -DcodeFlushTestJvmArgs= turns it off -->
         <codeFlushTestJvmArgs></codeFlushTestJvmArgs>
