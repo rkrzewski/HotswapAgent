@@ -172,6 +172,8 @@ public class PluginRegistry {
             return null;
         }
 
+        pluginManager.initPluginClasses(pluginClass, appClassLoader, appClassLoader.getClass().getProtectionDomain());
+
         // already initialized in this or parent classloader
         if (doHasPlugin(clazz, appClassLoader, false, true)) {
             LOGGER.debug("Plugin {} already initialized in parent classloader of {}.", clazz, appClassLoader );

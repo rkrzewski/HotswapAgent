@@ -201,6 +201,7 @@ public class PluginClassFileTransformer implements HaClassFileTransformer {
         // ensure classloader initiated
         if (classLoader != null) {
             pluginManager.initClassLoader(classLoader, protectionDomain);
+            pluginManager.initPluginClasses(pluginAnnotation.getPluginClass().getName(), classLoader, protectionDomain);
         }
 
         // default result
