@@ -86,6 +86,7 @@ public class HotswapTransformer implements ClassFileTransformer {
     protected Map<ClassFileTransformer, ClassLoader> classLoaderTransformers = new LinkedHashMap<>();
 
     private final ClassLoaderSet closedClassLoaders = new ClassLoaderSet();
+    private final RedefinedCopies redefinedCopies = new RedefinedCopies(closedClassLoaders::contains);
 
     protected Map<ClassLoader, Boolean> seenClassLoaders = Collections.synchronizedMap(new WeakHashMap<>());
     private final RedefinedClassRegistry redefinedClasses = new RedefinedClassRegistry();
@@ -219,6 +220,10 @@ public class HotswapTransformer implements ClassFileTransformer {
     @Override
     public byte[] transform(final ClassLoader classLoader, String className, Class<?> redefiningClass,
                             final ProtectionDomain protectionDomain, byte[] bytes) throws IllegalClassFormatException {
+        if (redefiningClass != null && redefinedCopies.isRepeating()) {
+            // already transformed, and the plugins know the change
+            return null;
+        }
         if (redefiningClass == null && PluginManager.getInstance().isDiscarded(classLoader)) {
             return null;
         }
@@ -229,7 +234,9 @@ public class HotswapTransformer implements ClassFileTransformer {
         scheduler.onRedefinitionStepStarted();
         try {
             PluginManager.getInstance().getReloadTracker().redefining(classLoader, redefiningClass);
-            return doTransform(classLoader, className, redefiningClass, protectionDomain, bytes);
+            byte[] result = doTransform(classLoader, className, redefiningClass, protectionDomain, bytes);
+            redefinedCopies.redefining(redefiningClass, result != null ? result : bytes);
+            return result;
         } finally {
             scheduler.onRedefinitionStepFinished();
         }
@@ -469,6 +476,13 @@ public class HotswapTransformer implements ClassFileTransformer {
         }
 
         return regexp;
+    }
+
+    /**
+     * @return classes redefined in several class loaders
+     */
+    public RedefinedCopies getRedefinedCopies() {
+        return redefinedCopies;
     }
 
     /**

@@ -38,6 +38,7 @@ import org.hotswap.agent.command.impl.SchedulerImpl;
 import org.hotswap.agent.logging.AgentLogger;
 import org.hotswap.agent.reload.ReloadTracker;
 import org.hotswap.agent.util.ClassLoaderSet;
+import org.hotswap.agent.util.ClosedClassLoaderCollector;
 import org.hotswap.agent.util.HotswapTransformer;
 import org.hotswap.agent.util.classloader.ClassLoaderDefineClassPatcher;
 import org.hotswap.agent.watch.Watcher;
@@ -170,10 +171,18 @@ public class PluginManager {
                     Boolean.parseBoolean(System.getProperty("hotswapagent.jmx", "true"))
                             ? () -> HotswapAgentManagement.register(this) : null);
             if (isOnClsRedefinedSupported) {
+                if (!Boolean.getBoolean("hotswapagent.disableClosedClassLoaderGc")) {
+                    closedClassLoaderCollector = new ClosedClassLoaderCollector(scheduler);
+                }
                 JBR.getHotswap().addListener(new Hotswap.Listener() {
                     @Override
                     public void onClassesRedefined() {
-                        scheduler.onClassesRedefined();
+                        Map<Class<?>, byte[]> copies = hotswapTransformer.getRedefinedCopies().finished();
+                        if (copies.isEmpty()) {
+                            scheduler.onClassesRedefined();
+                        } else {
+                            redefineCopies(copies);
+                        }
                     }
                 });
             }
@@ -191,11 +200,34 @@ public class PluginManager {
         instrumentation.addTransformer(hotswapTransformer);
     }
 
+    /**
+     * Redefine the classes once more, see {@link org.hotswap.agent.util.RedefinedCopies}. The commands scheduled by plugins
+     * wait for the end of this redefinition, reported as the previous one.
+     */
+    private void redefineCopies(Map<Class<?>, byte[]> copies) {
+        scheduler.onRedefinitionStepStarted();
+        // the JVM reports the end of a redefinition in the thread of the debugger
+        Thread thread = new Thread(() -> {
+            try {
+                hotswapTransformer.getRedefinedCopies().repeat(() -> hotswap(copies));
+            } catch (RuntimeException | LinkageError e) {
+                LOGGER.error("Unable to redefine classes loaded by several class loaders once more", e);
+                scheduler.onClassesRedefined();
+            } finally {
+                scheduler.onRedefinitionStepFinished();
+            }
+        }, "HotswapAgent-redefineCopies");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
     ClassLoaderDefineClassPatcher classLoaderPatcher = new ClassLoaderDefineClassPatcher();
     Map<ClassLoader, PluginConfiguration> classLoaderConfigurations = Collections.synchronizedMap(new HashMap<>());
+    private final ClassLoaderSet discardedClassLoaders = new ClassLoaderSet();
+    // null if the JVM does not need it
+    private volatile ClosedClassLoaderCollector closedClassLoaderCollector;
     // classloaders that get plugin classes on demand -> plugin packages already copied, guarded by initClassLoaderLock
     private final Map<ClassLoader, Set<String>> onDemandClassLoaders = Collections.synchronizedMap(new WeakHashMap<>());
-    private final ClassLoaderSet discardedClassLoaders = new ClassLoaderSet();
     Set<ClassLoaderInitListener> classLoaderInitListeners = new HashSet<>();
 
     public void registerClassLoaderInitListener(ClassLoaderInitListener classLoaderInitListener) {
@@ -301,6 +333,9 @@ public class PluginManager {
         onDemandClassLoaders.remove(classLoader);
         hotswapTransformer.closeClassLoader(classLoader);
         watcher.closeClassLoader(classLoader);
+        if (closedClassLoaderCollector != null) {
+            closedClassLoaderCollector.closed(classLoader);
+        }
     }
 
     /**
@@ -413,6 +448,7 @@ public class PluginManager {
                 synchronized (hotswapLock) {
                     scheduler.onRedefinitionStepStarted();
                     reloadTracker.agentRedefinitionStarted();
+                    hotswapTransformer.getRedefinedCopies().agentRedefinitionStarted();
                     hotswapTransformer.getStaticInitializers().agentRedefinitionStarted();
                     Throwable error = null;
                     try {
@@ -423,6 +459,7 @@ public class PluginManager {
                         error = t;
                         throw t;
                     } finally {
+                        hotswapTransformer.getRedefinedCopies().agentRedefinitionFinished();
                         reloadTracker.agentRedefinitionFinished(reloadMap.keySet(), error);
                         scheduler.onRedefinitionStepFinished();
                         if (error != null) {

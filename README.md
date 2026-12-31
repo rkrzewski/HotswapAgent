@@ -218,6 +218,23 @@ Hotswap agent is a plugin container with plugin manager, plugin registry, and se
 for class annotated with @Plugin annotation, injects agent services, and registers reloading hooks. Runtime bytecode
 modification is provided by Javassist library.
 
+### Redeployment and redefinition by a debugger
+A debugger redefines all loaded classes of a name, also those of an application that was undeployed but is still in memory.
+JetBrains Runtime 21 and 25 mixes up classes of the same name in different class loaders then
+([JBR-10953](https://youtrack.jetbrains.com/issue/JBR-10953)). Errors like
+`IllegalAccessError: class X tried to access private field X.y` or `Can not set field X.y to X` are the result, or the JVM
+rejects the redefinition (JDWP error 113).
+On a JVM that reports the end of a redefinition, Hotswap Agent:
+
+* runs the garbage collector shortly after an application was undeployed, until its classes are unloaded. Use
+  `-Dhotswapagent.disableClosedClassLoaderGc=true` to disable it,
+* redefines the classes of the running application once more if there are still classes of an undeployed one.
+
+Changes made within the first seconds after a redeployment can still fail; deploy the application again. The agent logs a
+warning if the undeployed application stays in memory, e.g. because a library did not stop its threads. Restart the server
+if the debugger fails to redefine classes then. The same class in several running applications cannot be repaired, the
+agent logs a warning.
+
 ### Plugins
 Plugins administered by Hotswap Agent are usually focused on a specific framework. For example, Spring plugin
 uses HA services to:
