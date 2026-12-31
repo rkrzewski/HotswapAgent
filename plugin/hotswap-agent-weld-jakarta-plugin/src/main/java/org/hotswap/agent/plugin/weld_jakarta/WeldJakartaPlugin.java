@@ -20,12 +20,20 @@ package org.hotswap.agent.plugin.weld_jakarta;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.ref.WeakReference;
+import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.WeakHashMap;
 
 import org.hotswap.agent.annotation.Init;
@@ -35,7 +43,9 @@ import org.hotswap.agent.annotation.Plugin;
 import org.hotswap.agent.command.Scheduler;
 import org.hotswap.agent.config.PluginConfiguration;
 import org.hotswap.agent.javassist.CtClass;
+import org.hotswap.agent.javassist.CtMethod;
 import org.hotswap.agent.javassist.NotFoundException;
+import org.hotswap.agent.javassist.bytecode.Descriptor;
 import org.hotswap.agent.logging.AgentLogger;
 import org.hotswap.agent.plugin.weld_jakarta.command.BdaAgentRegistry;
 import org.hotswap.agent.plugin.weld_jakarta.command.BeanClassRefreshCommand;
@@ -43,6 +53,7 @@ import org.hotswap.agent.plugin.weld_jakarta.transformer.AbstractClassBeanTransf
 import org.hotswap.agent.plugin.weld_jakarta.transformer.BeanDeploymentArchiveTransformer;
 import org.hotswap.agent.plugin.weld_jakarta.transformer.CdiContextsTransformer;
 import org.hotswap.agent.plugin.weld_jakarta.transformer.ProxyFactoryTransformer;
+import org.hotswap.agent.plugin.weld_jakarta.transformer.WildFlyComponentTransformer;
 import org.hotswap.agent.util.AnnotationHelper;
 import org.hotswap.agent.util.IOUtils;
 import org.hotswap.agent.util.ReflectionHelper;
@@ -62,12 +73,15 @@ import org.hotswap.agent.watch.Watcher;
         description = "Weld Jakarta framework(http://weld.cdi-spec.org/). Reload, reinject bean, redefine proxy class after bean class definition/redefinition.",
         testedVersions = {"5.1.2"},
         expectedVersions = {"5.x"},
-        supportClass = {BeanDeploymentArchiveTransformer.class, ProxyFactoryTransformer.class, AbstractClassBeanTransformer.class, CdiContextsTransformer.class})
+        supportClass = {BeanDeploymentArchiveTransformer.class, ProxyFactoryTransformer.class, AbstractClassBeanTransformer.class, CdiContextsTransformer.class,
+                WildFlyComponentTransformer.class})
 public class WeldJakartaPlugin {
 
     private static AgentLogger LOGGER = AgentLogger.getLogger(WeldJakartaPlugin.class);
 
     private static final String VETOED_ANNOTATION = "jakarta.enterprise.inject.Vetoed";
+    private static final String[] EJB_ANNOTATIONS = { "jakarta.ejb.Stateless", "jakarta.ejb.Stateful",
+            "jakarta.ejb.Singleton" };
     private static final String DS_EXCLUDED_ANNOTATION = "org.apache.deltaspike.core.api.exclude.Exclude";
 
     /** True for UnitTests */
@@ -97,6 +111,9 @@ public class WeldJakartaPlugin {
     boolean initialized = false;
 
     private Map<Object, Object> registeredProxiedBeans = new WeakHashMap<>();
+
+    // bean -> instances the EE container (not a CDI context) keeps
+    private final Map<Object, List<WeakReference<Object>>> componentInstances = new WeakHashMap<>();
 
     private BeanReloadStrategy beanReloadStrategy;
 
@@ -210,6 +227,37 @@ public class WeldJakartaPlugin {
     }
 
     /**
+     * Register an instance of an EE component (EJB), to inject it again when its class is redefined.
+     *
+     * @param bean     the bean of the component
+     * @param instance the instance
+     */
+    public void registerComponentInstance(Object bean, Object instance) {
+        synchronized (componentInstances) {
+            List<WeakReference<Object>> instances = componentInstances.computeIfAbsent(bean, b -> new ArrayList<>());
+            instances.removeIf(reference -> reference.get() == null);
+            instances.add(new WeakReference<>(instance));
+        }
+    }
+
+    /**
+     * @param bean the bean of an EE component (EJB)
+     * @return its living instances
+     */
+    public List<Object> getComponentInstances(Object bean) {
+        List<Object> result = new ArrayList<>();
+        synchronized (componentInstances) {
+            for (WeakReference<Object> reference : componentInstances.getOrDefault(bean, Collections.emptyList())) {
+                Object instance = reference.get();
+                if (instance != null) {
+                    result.add(instance);
+                }
+            }
+        }
+        return result;
+    }
+
+    /**
      * If bda archive is defined for given class than new BeanClassRefreshCommand is created
      *
      * @param classLoader
@@ -246,6 +294,8 @@ public class WeldJakartaPlugin {
             return;
         }
 
+        warnNewEjbMethods(ctClass, original);
+
         try {
             String archivePath = getArchivePath(classLoader, ctClass, original.getName());
             if (isBdaRegistered(classLoader, archivePath)) {
@@ -258,6 +308,33 @@ public class WeldJakartaPlugin {
             }
         } catch (Exception e) {
             LOGGER.error("classReload() exception {}.", e, e.getMessage());
+        }
+    }
+
+    // The container generates the views of an EJB when it deploys the application, they do not get new methods.
+    private void warnNewEjbMethods(CtClass ctClass, Class<?> original) {
+        boolean ejb = false;
+        for (String annotation : EJB_ANNOTATIONS) {
+            ejb |= AnnotationHelper.hasAnnotation(ctClass, annotation);
+        }
+        if (!ejb) {
+            return;
+        }
+        Set<String> known = new HashSet<>();
+        for (Method method : original.getMethods()) {
+            known.add(method.getName() + "/" + method.getParameterCount());
+        }
+        Set<String> added = new TreeSet<>();
+        for (CtMethod method : ctClass.getDeclaredMethods()) {
+            int modifiers = method.getModifiers();
+            if (Modifier.isPublic(modifiers) && !Modifier.isStatic(modifiers)
+                    && !known.contains(method.getName() + "/" + Descriptor.numOfParameters(method.getSignature()))) {
+                added.add(method.getName());
+            }
+        }
+        if (!added.isEmpty()) {
+            LOGGER.warning("Other classes cannot call new public methods of EJB {} before the application is deployed again: {}",
+                    original.getName(), added);
         }
     }
 

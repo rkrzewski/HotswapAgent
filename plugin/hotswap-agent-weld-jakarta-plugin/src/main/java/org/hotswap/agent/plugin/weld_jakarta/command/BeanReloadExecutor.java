@@ -36,6 +36,7 @@ import jakarta.enterprise.context.spi.CreationalContext;
 import jakarta.enterprise.inject.Any;
 import jakarta.enterprise.inject.spi.Bean;
 import jakarta.enterprise.inject.spi.BeanAttributes;
+import jakarta.enterprise.inject.spi.InjectionTarget;
 import jakarta.enterprise.inject.spi.BeanManager;
 import jakarta.enterprise.inject.spi.CDI;
 import jakarta.enterprise.util.AnnotationLiteral;
@@ -53,6 +54,7 @@ import org.jboss.weld.annotated.enhanced.jlr.EnhancedAnnotatedTypeImpl;
 import org.jboss.weld.annotated.slim.SlimAnnotatedType;
 import org.jboss.weld.bean.AbstractClassBean;
 import org.jboss.weld.bean.ManagedBean;
+import org.jboss.weld.bean.SessionBean;
 import org.jboss.weld.bean.attributes.BeanAttributesFactory;
 // import org.jboss.weld.context.ContextNotActiveException;
 import org.jboss.weld.manager.BeanManagerImpl;
@@ -111,7 +113,10 @@ public class BeanReloadExecutor {
                 if (bean instanceof AbstractClassBean) {
                     EnhancedAnnotatedType eat = createAnnotatedTypeForExistingBeanClass(bdaId, bean);
                     if (!eat.isAbstract() || !eat.getJavaClass().isInterface()) { // injectionTargetCannotBeCreatedForInterface
-                        ((AbstractClassBean)bean).setProducer(beanManager.getLocalInjectionTargetFactory(eat).createInjectionTarget(eat, bean, false));
+                        ((AbstractClassBean)bean).setProducer(createInjectionTarget(beanManager, eat, bean));
+                        if (bean instanceof SessionBean) {
+                            doReinjectComponentInstances(beanManager, (AbstractClassBean) bean);
+                        }
                         if (isReinjectingContext(bean) || HaCdiCommons.isInExtraScope(bean)) {
                             doReloadAbstractClassBean(beanManager, (AbstractClassBean) bean, oldSignatures, reloadStrategy);
                             LOGGER.debug("Bean reloaded '{}'", bean.getBeanClass().getName());
@@ -125,6 +130,32 @@ public class BeanReloadExecutor {
             }
         } else {
             doDefineNewManagedBean(beanManager, bdaId, beanClass);
+        }
+    }
+
+    /**
+     * Create the injection target as Weld does when it starts: extensions may replace it, e.g. the one of resteasy-cdi
+     * adds the injection of @Context fields.
+     */
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private static InjectionTarget createInjectionTarget(BeanManagerImpl beanManager, EnhancedAnnotatedType eat, Bean<?> bean) {
+        InjectionTarget injectionTarget = beanManager.getLocalInjectionTargetFactory(eat).createInjectionTarget(eat, bean, false);
+        try {
+            InjectionTarget processed = beanManager.fireProcessInjectionTarget(eat.slim(), injectionTarget);
+            LOGGER.debug("Injection target of bean '{}': {}", bean.getBeanClass().getName(), processed.getClass().getName());
+            return processed;
+        } catch (RuntimeException e) {
+            LOGGER.warning("CDI extensions could not process the injection of bean '{}' again", e, bean.getBeanClass().getName());
+            return injectionTarget;
+        }
+    }
+
+    /**
+     * Inject the existing instances of a session bean again. The EJB container keeps them, not a CDI context.
+     */
+    private static void doReinjectComponentInstances(BeanManagerImpl beanManager, AbstractClassBean<?> bean) {
+        for (Object instance : ComponentInstanceRegistrar.getInstances(bean, bean.getBeanClass().getClassLoader())) {
+            doCallInject(beanManager, bean, instance);
         }
     }
 
