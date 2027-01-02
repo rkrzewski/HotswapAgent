@@ -68,8 +68,9 @@ public class JBossModulesPlugin {
                     "}" +
                     "return $_;"
                 );
-            ctClass.getDeclaredMethod("unloadModuleLocal", new CtClass[]{classPool.get(String.class.getName()), classPool.get("org.jboss.modules.Module")}).insertBefore(
-                        "if(!$1.matches(\"" + SKIP_MODULES_REGEXP + "\")) {" +
+            ctClass.getDeclaredMethod("unloadModuleLocal", new CtClass[]{classPool.get(String.class.getName()), classPool.get("org.jboss.modules.Module")}).insertAfter(
+                        // the module stays in use if the name is unknown or an alias
+                        "if($_ && $1.equals($2.getName()) && !$1.matches(\"" + SKIP_MODULES_REGEXP + "\")) {" +
                             PluginManagerInvoker.buildCallDiscardClassLoader("$2.getClassLoaderPrivate()") +
                         "}"
                     );
@@ -80,8 +81,12 @@ public class JBossModulesPlugin {
                         "}" +
                         "return $_;"
                     );
-            ctClass.getDeclaredMethod("unloadModuleLocal", new CtClass[]{classPool.get("org.jboss.modules.Module")}).insertBefore(
-                        "if(!$1.getIdentifier().getName().matches(\"" + SKIP_MODULES_REGEXP + "\")) {" +
+            // no result here, a module which is not registered (any more) is ignored
+            CtMethod unload = ctClass.getDeclaredMethod("unloadModuleLocal", new CtClass[]{classPool.get("org.jboss.modules.Module")});
+            unload.addLocalVariable("$$ha$registered", CtClass.booleanType);
+            unload.insertBefore("$$ha$registered = this.findLoadedModuleLocal($1.getIdentifier()) == $1;");
+            unload.insertAfter(
+                        "if($$ha$registered && !$1.getIdentifier().getName().matches(\"" + SKIP_MODULES_REGEXP + "\")) {" +
                             PluginManagerInvoker.buildCallDiscardClassLoader("$1.getClassLoaderPrivate()") +
                         "}"
                     );

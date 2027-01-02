@@ -29,15 +29,25 @@ import java.lang.instrument.Instrumentation;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Proxy;
+import java.net.URI;
+import java.net.URL;
+import java.security.ProtectionDomain;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.locks.ReentrantLock;
 
+import org.hotswap.agent.annotation.Init;
+import org.hotswap.agent.annotation.Plugin;
 import org.hotswap.agent.command.impl.SchedulerImpl;
+import org.hotswap.agent.util.HaClassFileTransformer;
+import org.hotswap.agent.util.HotswapTransformer;
 import org.hotswap.agent.util.RedefinedClassRegistry;
+import org.hotswap.agent.watch.WatchEventListener;
+import org.hotswap.agent.watch.Watcher;
 import org.hotswap.agent.watch.WatcherFactory;
 import org.junit.Test;
 
@@ -166,11 +176,9 @@ public class PluginManagerHotswapTest {
     @Test
     public void discardedClassLoaderIsNotInitializedAgain() throws Exception {
         PluginManager pluginManager = newPluginManager(null);
+        pluginManager.watcher = new WatcherFactory().getWatcher();
         ClassLoader classLoader = new ClassLoader(null) { };
         pluginManager.classLoaderConfigurations.put(classLoader, new PluginConfiguration(classLoader));
-        Field field = PluginManager.class.getDeclaredField("watcher");
-        field.setAccessible(true);
-        field.set(pluginManager, new WatcherFactory().getWatcher());
 
         pluginManager.discardClassLoader(classLoader);
         pluginManager.initClassLoader(classLoader);
@@ -179,6 +187,155 @@ public class PluginManagerHotswapTest {
         assertFalse(pluginManager.classLoaderConfigurations.containsKey(classLoader));
         assertNull(pluginManager.getPluginRegistry().initializePlugin("test.Plugin", classLoader));
         assertFalse(pluginManager.isDiscarded(getClass().getClassLoader()));
+    }
+
+    /**
+     * Code inserted into the classes of an application asks isPluginDisabled() before it calls the plugin. It may still be
+     * executed after the plugins were removed, by a thread of the application which has not stopped yet.
+     */
+    @Test
+    public void insertedCodeDoesNotCallPluginOfDiscardedClassLoader() throws Exception {
+        PluginManager pluginManager = newPluginManager(null);
+        pluginManager.watcher = new WatcherFactory().getWatcher();
+        ClassLoader classLoader = new ClassLoader(null) { };
+        pluginManager.classLoaderConfigurations.put(classLoader, new PluginConfiguration(classLoader));
+        String plugin = DiscardingPlugin.class.getName();
+        assertFalse(pluginManager.isPluginDisabled(plugin, classLoader));
+
+        pluginManager.discardClassLoader(classLoader);
+
+        assertTrue(pluginManager.isPluginDisabled(plugin, classLoader));
+    }
+
+    /**
+     * A debugger redefines all classes of a name, also those of an undeployed application which is still in memory. Plugins
+     * must not see them, they would be initialized in its class loader again.
+     */
+    @Test
+    public void classOfDiscardedClassLoaderIsNotTransformed() throws Exception {
+        // the transformer uses the singleton
+        PluginManager pluginManager = PluginManager.getInstance();
+        Watcher watcher = pluginManager.watcher;
+        pluginManager.watcher = new WatcherFactory().getWatcher();
+        List<Class<?>> transformed = new ArrayList<>();
+        HaClassFileTransformer transformer = new HaClassFileTransformer() {
+            @Override
+            public boolean isForRedefinitionOnly() {
+                return false;
+            }
+
+            @Override
+            public byte[] transform(ClassLoader loader, String className, Class<?> classBeingRedefined,
+                                    ProtectionDomain protectionDomain, byte[] classfileBuffer) {
+                transformed.add(classBeingRedefined);
+                return classfileBuffer;
+            }
+        };
+        HotswapTransformer hotswapTransformer = pluginManager.getHotswapTransformer();
+        // registered for all class loaders, as the static methods of a plugin are
+        hotswapTransformer.registerTransformer(null, "test.Discarded", transformer);
+        try {
+            ClassLoader classLoader = new ClassLoader(null) { };
+            pluginManager.discardClassLoader(classLoader);
+
+            assertNull(hotswapTransformer.transform(classLoader, "test/Discarded", A.class, null, new byte[1]));
+            assertNull(hotswapTransformer.transform(classLoader, "test/Discarded", null, null, new byte[1]));
+            assertTrue(transformed.isEmpty());
+        } finally {
+            hotswapTransformer.removeTransformer("test.Discarded", transformer);
+            pluginManager.watcher = watcher;
+        }
+    }
+
+    /**
+     * The configuration refers to the class loader and would keep it in memory.
+     */
+    @Test
+    public void classLoaderDiscardedDuringItsInitializationIsNotKept() throws Exception {
+        PluginManager pluginManager = newPluginManager(null);
+        pluginManager.watcher = new WatcherFactory().getWatcher();
+        ClassLoader classLoader = new ClassLoader(null) { };
+        List<ClassLoader> initialized = new ArrayList<>();
+        pluginManager.registerClassLoaderInitListener(initialized::add);
+        initialized.clear();
+        ReentrantLock lock = pluginManager.getInitClassLoaderLock();
+        Thread thread = new Thread(() -> pluginManager.initClassLoader(classLoader));
+
+        lock.lock();
+        try {
+            thread.start();
+            for (int i = 0; i < 1000 && !lock.hasQueuedThread(thread); i++) {
+                Thread.sleep(10);
+            }
+            assertTrue(lock.hasQueuedThread(thread));
+            pluginManager.discardClassLoader(classLoader);
+        } finally {
+            lock.unlock();
+        }
+        thread.join(10000);
+
+        assertFalse(thread.isAlive());
+        assertFalse(pluginManager.classLoaderConfigurations.containsKey(classLoader));
+        assertTrue(initialized.isEmpty());
+    }
+
+    /**
+     * The same while a plugin is being initialized: nothing it registered may stay, before or after the class loader was
+     * discarded.
+     */
+    @Test
+    public void pluginOfClassLoaderDiscardedDuringItsInitializationIsNotKept() throws Exception {
+        PluginManager pluginManager = newPluginManager(null);
+        RecordingWatcher watcher = new RecordingWatcher();
+        pluginManager.watcher = watcher;
+        PluginRegistry registry = pluginManager.getPluginRegistry();
+        registry.registeredPlugins.put(DiscardingPlugin.class, Collections.synchronizedMap(new HashMap<>()));
+        ClassLoader classLoader = new ClassLoader(null) { };
+        pluginManager.classLoaderConfigurations.put(classLoader, new PluginConfiguration(classLoader));
+
+        assertNull(registry.initializePlugin(DiscardingPlugin.class.getName(), classLoader));
+
+        assertTrue(pluginManager.isDiscarded(classLoader));
+        assertTrue(registry.registeredPlugins.get(DiscardingPlugin.class).isEmpty());
+        assertTrue(watcher.listeners.isEmpty());
+        assertFalse(pluginManager.classLoaderConfigurations.containsKey(classLoader));
+    }
+
+    @Plugin(name = "Discarding", testedVersions = {})
+    public static class DiscardingPlugin {
+        @Init
+        public void init(PluginManager pluginManager, ClassLoader classLoader) {
+            // as if another thread did it
+            pluginManager.discardClassLoader(classLoader);
+            pluginManager.getWatcher().addEventListener(classLoader, (URL) null, event -> { });
+        }
+    }
+
+    private static class RecordingWatcher implements Watcher {
+        final List<ClassLoader> listeners = new ArrayList<>();
+
+        @Override
+        public void addEventListener(ClassLoader classLoader, URI pathPrefix, WatchEventListener listener) {
+            listeners.add(classLoader);
+        }
+
+        @Override
+        public void addEventListener(ClassLoader classLoader, URL pathPrefix, WatchEventListener listener) {
+            listeners.add(classLoader);
+        }
+
+        @Override
+        public void closeClassLoader(ClassLoader classLoader) {
+            listeners.remove(classLoader);
+        }
+
+        @Override
+        public void run() {
+        }
+
+        @Override
+        public void stop() {
+        }
     }
 
     private static PluginManager newPluginManager(Instrumentation instrumentation) throws Exception {

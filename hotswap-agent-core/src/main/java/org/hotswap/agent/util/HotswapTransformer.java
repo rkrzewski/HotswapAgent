@@ -85,8 +85,6 @@ public class HotswapTransformer implements ClassFileTransformer {
     // keep track about which classloader requested which transformer
     protected Map<ClassFileTransformer, ClassLoader> classLoaderTransformers = new LinkedHashMap<>();
 
-    private final ClassLoaderSet closedClassLoaders = new ClassLoaderSet();
-
     protected Map<ClassLoader, Boolean> seenClassLoaders = Collections.synchronizedMap(new WeakHashMap<>());
     private final RedefinedClassRegistry redefinedClasses = new RedefinedClassRegistry();
     private final StaticInitializerRegistry staticInitializers = new StaticInitializerRegistry();
@@ -179,7 +177,6 @@ public class HotswapTransformer implements ClassFileTransformer {
      * @param classLoader
      */
     public void closeClassLoader(ClassLoader classLoader) {
-        closedClassLoaders.add(classLoader);
         synchronized (transformersLock) {
             for (Iterator<Map.Entry<ClassFileTransformer, ClassLoader>> entryIterator = classLoaderTransformers.entrySet().iterator();
                     entryIterator.hasNext(); ) {
@@ -200,13 +197,6 @@ public class HotswapTransformer implements ClassFileTransformer {
     }
 
     /**
-     * The class loader is used (again), its classes are transformed also when they are redefined.
-     */
-    public void openClassLoader(ClassLoader classLoader) {
-        closedClassLoaders.remove(classLoader);
-    }
-
-    /**
      * Main transform method called by Java instrumentation.
      * <p/>
      * <p>It does not do the instrumentation itself, instead iterates registered transformers and compares
@@ -219,9 +209,6 @@ public class HotswapTransformer implements ClassFileTransformer {
     @Override
     public byte[] transform(final ClassLoader classLoader, String className, Class<?> redefiningClass,
                             final ProtectionDomain protectionDomain, byte[] bytes) throws IllegalClassFormatException {
-        if (redefiningClass == null && PluginManager.getInstance().isDiscarded(classLoader)) {
-            return null;
-        }
         Scheduler scheduler = redefiningClass != null ? PluginManager.getInstance().getScheduler() : null;
         if (scheduler == null) {
             return doTransform(classLoader, className, redefiningClass, protectionDomain, bytes);
@@ -242,9 +229,10 @@ public class HotswapTransformer implements ClassFileTransformer {
             // autoHotswap records the class again after its redefinition succeeded
             redefinedClasses.forget(redefiningClass);
         }
-        if (redefiningClass != null && closedClassLoaders.contains(classLoader)) {
-            // A debugger also redefines the classes of an undeployed application which is still in memory. Plugins must
-            // not be initialized there again.
+        if (PluginManager.getInstance().isDiscarded(classLoader)) {
+            // Classes of an undeployed application which is still in memory: some are loaded while it is being stopped, and a
+            // debugger redefines them together with those of the running one. Plugins must not be initialized there again.
+            // A closed class loader is different, a server may use it for another deployment.
             return null;
         }
 

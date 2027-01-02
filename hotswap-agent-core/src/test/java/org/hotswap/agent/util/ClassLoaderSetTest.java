@@ -33,7 +33,7 @@ public class ClassLoaderSetTest {
     private final ClassLoaderSet set = new ClassLoaderSet();
 
     @Test
-    public void addAndRemove() {
+    public void containsAddedClassLoader() {
         ClassLoader classLoader = new ClassLoader() { };
         assertFalse(set.contains(classLoader));
         assertFalse(set.contains(null));
@@ -41,8 +41,6 @@ public class ClassLoaderSetTest {
         assertFalse(set.add(classLoader));
         assertTrue(set.contains(classLoader));
         assertFalse(set.contains(new ClassLoader() { }));
-        assertTrue(set.remove(classLoader));
-        assertFalse(set.contains(classLoader));
     }
 
     @Test

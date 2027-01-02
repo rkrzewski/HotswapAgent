@@ -128,9 +128,13 @@ public class PluginManager {
      *
      * @param pluginClassName type of the plugin
      * @param classLoader application classloader
-     * @return true if the plugin is disabled in the classloader
+     * @return true if the plugin is disabled in the classloader, or if the classloader was discarded: its plugins are gone,
+     *         but code inserted into its classes may still be executed
      */
     public boolean isPluginDisabled(String pluginClassName, ClassLoader classLoader) {
+        if (isDiscarded(classLoader))
+            return true;
+
         PluginConfiguration pluginConfiguration = getPluginConfiguration(classLoader);
         return pluginConfiguration != null
                 && pluginConfiguration.isDisabledPlugin(pluginRegistry.getPluginClass(pluginClassName));
@@ -210,9 +214,6 @@ public class PluginManager {
         if (classLoaderConfigurations.containsKey(classLoader) || isDiscarded(classLoader))
             return;
 
-        // a server may start an application again with the same class loader
-        hotswapTransformer.openClassLoader(classLoader);
-
         // parent of current classloader (system/bootstrap)
         if (getClass().getClassLoader() != null &&
             classLoader != null &&
@@ -235,6 +236,11 @@ public class PluginManager {
             // create new configuration for the classloader
             PluginConfiguration pluginConfiguration = new PluginConfiguration(getPluginConfiguration(getClass().getClassLoader()), classLoader, false);
             classLoaderConfigurations.put(classLoader, pluginConfiguration);
+            // discarded while this thread was waiting for the lock, nobody else would remove the configuration
+            if (isDiscarded(classLoader)) {
+                classLoaderConfigurations.remove(classLoader);
+                return;
+            }
             pluginConfiguration.init();
         } finally {
             initClassLoaderLock.unlock();
@@ -243,6 +249,21 @@ public class PluginManager {
         // call listeners
         for (ClassLoaderInitListener classLoaderInitListener : classLoaderInitListeners)
             classLoaderInitListener.onInit(classLoader);
+
+        closeIfDiscarded(classLoader);
+    }
+
+    /**
+     * To be called after something was registered for a classloader. discardClassLoader() marks the classloader first and
+     * cleans up afterwards, so what was registered too late for its cleanup is removed here.
+     *
+     * @return true if the classloader was discarded
+     */
+    boolean closeIfDiscarded(ClassLoader classLoader) {
+        if (!isDiscarded(classLoader))
+            return false;
+        closeClassLoader(classLoader);
+        return true;
     }
 
     /**

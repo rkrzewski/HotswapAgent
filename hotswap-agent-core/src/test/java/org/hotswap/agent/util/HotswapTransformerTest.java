@@ -120,11 +120,10 @@ public class HotswapTransformerTest {
     }
 
     /**
-     * A debugger redefines all classes of a name, also those of an undeployed application which is still in memory. Plugins
-     * must not see them, they would be initialized in its class loader again.
+     * Undertow closes the class loader when a deployment stops, another deployment may still use it.
      */
     @Test
-    public void classOfClosedClassLoaderIsNotTransformedWhenRedefined() throws Exception {
+    public void classOfClosedClassLoaderIsTransformedWhenRedefined() throws Exception {
         HotswapTransformer hotswapTransformer = new HotswapTransformer();
         ClassLoader classLoader = new URLClassLoader(new URL[0], null);
         hotswapTransformer.seenClassLoaders.put(classLoader, true);
@@ -133,9 +132,6 @@ public class HotswapTransformerTest {
         assertArrayEquals(TRANSFORMED, redefine(hotswapTransformer, classLoader));
 
         hotswapTransformer.closeClassLoader(classLoader);
-        assertNull(redefine(hotswapTransformer, classLoader));
-
-        hotswapTransformer.openClassLoader(classLoader);
         assertArrayEquals(TRANSFORMED, redefine(hotswapTransformer, classLoader));
     }
 

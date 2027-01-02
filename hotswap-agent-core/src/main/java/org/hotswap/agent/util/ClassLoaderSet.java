@@ -30,6 +30,9 @@ import java.util.Map;
  * A set based on WeakHashMap forgets a class loader too early: the garbage collector clears weak references although an
  * object waiting for its finalizer still refers to the class loader. Its classes are loaded at least until the next garbage
  * collection, and a debugger redefines them.
+ * <p>
+ * Class loaders are recognized by their identity hash code. Two live class loaders can have the same one, although this is
+ * very unlikely, and are then taken for each other. Reference.refersTo() would tell them apart, but it needs Java 16.
  */
 public class ClassLoaderSet {
 
@@ -45,11 +48,6 @@ public class ClassLoaderSet {
         }
         entries.put(identity, new Entry(classLoader, identity, unloaded));
         return true;
-    }
-
-    public synchronized boolean remove(ClassLoader classLoader) {
-        removeUnloaded();
-        return entries.remove(System.identityHashCode(classLoader)) != null;
     }
 
     public synchronized boolean contains(ClassLoader classLoader) {

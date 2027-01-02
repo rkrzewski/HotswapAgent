@@ -166,6 +166,19 @@ public class PluginRegistry {
             return null;
         }
 
+        Object pluginInstance = null;
+        try {
+            pluginInstance = doInitializePlugin(pluginClass, appClassLoader);
+        } catch (RuntimeException e) {
+            // another thread may discard the classloader and remove the plugin while it is being initialized
+            if (!pluginManager.isDiscarded(appClassLoader))
+                throw e;
+            LOGGER.debug("Initialization of plugin {} interrupted, classloader {} was discarded.", pluginClass, appClassLoader);
+        }
+        return pluginManager.closeIfDiscarded(appClassLoader) ? null : pluginInstance;
+    }
+
+    private Object doInitializePlugin(String pluginClass, ClassLoader appClassLoader) {
         // ensure classloader initialized
         pluginManager.initClassLoader(appClassLoader);
 
